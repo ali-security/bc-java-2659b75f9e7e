@@ -75,6 +75,12 @@ public class KGCMBlockCipher
     {
         this.forEncryption = forEncryption;
 
+        // A re-init must behave like a fresh cipher: drop any data buffered by an abandoned or failed
+        // operation and the GHASH accumulator it may have been folded into.
+        data.reset();
+        associatedText.reset();
+        Arrays.fill(b, 0L);
+
         KeyParameter engineParam;
         if (params instanceof AEADParameters)
         {
@@ -82,6 +88,7 @@ public class KGCMBlockCipher
 
             byte[] iv = param.getNonce();
             int diff = this.iv.length - iv.length;
+            checkNonceLength(diff);
             Arrays.fill(this.iv, (byte)0);
             System.arraycopy(iv, 0, this.iv, diff, iv.length);
 
@@ -107,6 +114,7 @@ public class KGCMBlockCipher
 
             byte[] iv = param.getIV();
             int diff = this.iv.length - iv.length;
+            checkNonceLength(diff);
             Arrays.fill(this.iv, (byte)0);
             System.arraycopy(iv, 0, this.iv, diff, iv.length);
 
@@ -138,8 +146,22 @@ public class KGCMBlockCipher
 //        }
 
         this.macBlock = new byte[blockSize];
+        // A null key re-uses the key from the previous init; the CTR engine keys the shared block
+        // cipher itself, so the second init is only there to reset its state.
         ctrEngine.init(true, new ParametersWithIV(engineParam, this.iv));
-        engine.init(true, engineParam);
+        if (engineParam != null)
+        {
+            engine.init(true, engineParam);
+        }
+    }
+
+    private void checkNonceLength(int diff)
+    {
+        // The nonce is zero-extended to one block; a longer one cannot be placed in it.
+        if (diff < 0)
+        {
+            throw new IllegalArgumentException("KGCM nonce must be at most " + blockSize + " bytes");
+        }
     }
 
     public String getAlgorithmName()
@@ -200,7 +222,16 @@ public class KGCMBlockCipher
         int len = data.size();
         if (!forEncryption && len < macSize)
         {
+            reset();
             throw new InvalidCipherTextException("data too short");
+        }
+
+        // Check the output buffer before anything is folded into the GHASH accumulator, so a caller
+        // can retry with a large enough buffer and still get the right tag.
+        int ctLen = forEncryption ? len : len - macSize;
+        if (out.length - outOff < ctLen + (forEncryption ? macSize : 0))
+        {
+            throw new OutputLengthException("Output buffer too short");
         }
 
         // TODO Total blocks restriction in GCM mode (extend limit naturally for larger block sizes?)
@@ -226,11 +257,6 @@ public class KGCMBlockCipher
         int resultLen;
         if (forEncryption)
         {
-            if (out.length - outOff - macSize < len)
-            {
-                throw new OutputLengthException("Output buffer too short");
-            }
-
             resultLen = ctrEngine.processBytes(data.getBuffer(), 0, len, out, outOff);
             resultLen += ctrEngine.doFinal(out, outOff + resultLen);
 
@@ -238,12 +264,6 @@ public class KGCMBlockCipher
         }
         else
         {
-            int ctLen = len - macSize; 
-            if (out.length - outOff < ctLen)
-            {
-                throw new OutputLengthException("Output buffer too short");
-            }
-
             calculateMac(data.getBuffer(), 0, ctLen, lenAAD);
 
             resultLen = ctrEngine.processBytes(data.getBuffer(), 0, ctLen, out, outOff);
@@ -273,6 +293,7 @@ public class KGCMBlockCipher
 
             if (!Arrays.constantTimeAreEqual(mac, calculatedMac))
             {
+                reset();
                 throw new InvalidCipherTextException("mac verification failed");
             }
 

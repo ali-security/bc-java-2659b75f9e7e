@@ -21,9 +21,6 @@ public class KCCMBlockCipher
     private static final int BYTES_IN_INT = 4;
     private static final int BITS_IN_BYTE = 8;
 
-    private static final int MAX_MAC_BIT_LENGTH = 512;
-    private static final int MIN_MAC_BIT_LENGTH = 64;
-
     private BlockCipher engine;
 
     private int macSize;
@@ -107,7 +104,7 @@ public class KCCMBlockCipher
 
             AEADParameters parameters = (AEADParameters)params;
 
-            if (parameters.getMacSize() > MAX_MAC_BIT_LENGTH || parameters.getMacSize() < MIN_MAC_BIT_LENGTH || parameters.getMacSize() % 8 != 0)
+            if (!isValidMacSize(parameters.getMacSize()))
             {
                 throw new IllegalArgumentException("Invalid mac size specified");
             }
@@ -129,15 +126,47 @@ public class KCCMBlockCipher
             throw new IllegalArgumentException("Invalid parameters specified");
         }
 
+        // The nonce fills one block; a longer one cannot be placed in G1.
+        if (nonce.length > engine.getBlockSize())
+        {
+            throw new IllegalArgumentException("KCCM nonce must be at most " + engine.getBlockSize() + " bytes");
+        }
+
         this.mac = new byte[macSize];
         this.forEncryption = forEncryption;
-        engine.init(true, cipherParameters);
 
-        counter[0] = 0x01; // defined in standard
-
-        if (initialAssociatedText != null)
+        // a null key re-uses the key from the previous init
+        if (cipherParameters != null)
         {
-            processAADBytes(initialAssociatedText, 0, initialAssociatedText.length);
+            engine.init(true, cipherParameters);
+        }
+
+        // A re-init must behave like a fresh cipher: drop any data or associated text buffered by an
+        // abandoned or failed operation. reset() also sets counter[0] = 0x01 (defined in standard) and
+        // loads the initial associated text.
+        reset();
+    }
+
+    /**
+     * The MAC size must be one the flag byte in G1 can encode - 64, 128, 256, 384 or 512 bits - and
+     * cannot exceed the block size.
+     */
+    private boolean isValidMacSize(int macSizeInBits)
+    {
+        if (macSizeInBits > engine.getBlockSize() * BITS_IN_BYTE)
+        {
+            return false;
+        }
+        switch (macSizeInBits)
+        {
+        case 64:
+        case 128:
+        case 256:
+        case 384:
+        case 512:
+            return true;
+        default:
+            return false;
         }
     }
 
@@ -161,34 +190,45 @@ public class KCCMBlockCipher
         associatedText.write(in, inOff, len);
     }
 
-    private void processAAD(byte[] assocText, int assocOff, int assocLen, int dataLen)
+    private void processAssociatedText(int dataLen)
     {
-        if (assocLen - assocOff < engine.getBlockSize())
-        {
-            throw new IllegalArgumentException("authText buffer too short");
-        }
-        if (assocLen % engine.getBlockSize() != 0)
+        int aadLen = associatedText.size();
+
+        boolean hasAssocText = aadLen > 0;
+
+        if (hasAssocText && aadLen % engine.getBlockSize() != 0)
         {
             throw new IllegalArgumentException("padding not supported");
         }
 
+        // The G1 block binds the nonce, data length and MAC-size flag into the MAC and must be
+        // processed unconditionally. DSTU 7624 carries the associated-data-present indicator as a flag
+        // bit inside G1, so it is not a gate on computing G1: skipping G1 when no AAD is present leaves
+        // the MAC independent of the nonce and enables cross-nonce forgery.
         System.arraycopy(nonce, 0, G1, 0, nonce.length - Nb_ - 1);
 
         intToBytes(dataLen, buffer, 0); // for G1
 
         System.arraycopy(buffer, 0, G1, nonce.length - Nb_ - 1, BYTES_IN_INT);
 
-        G1[G1.length - 1] = getFlag(true, macSize);
+        G1[G1.length - 1] = getFlag(hasAssocText, macSize);
 
         engine.processBlock(G1, 0, macBlock, 0);
 
-        intToBytes(assocLen, buffer, 0); // for G2
-
-        if (assocLen <= engine.getBlockSize() - Nb_)
+        if (!hasAssocText)
         {
-            for (int byteIndex = 0; byteIndex < assocLen; byteIndex++)
+            return;
+        }
+
+        intToBytes(aadLen, buffer, 0); // for G2
+
+        byte[] aad = associatedText.getBuffer();
+
+        if (aadLen <= engine.getBlockSize() - Nb_)
+        {
+            for (int byteIndex = 0; byteIndex < aadLen; byteIndex++)
             {
-                buffer[byteIndex + Nb_] ^= assocText[assocOff + byteIndex];
+                buffer[byteIndex + Nb_] ^= aad[byteIndex];
             }
 
             for (int byteIndex = 0; byteIndex < engine.getBlockSize(); byteIndex++)
@@ -208,12 +248,13 @@ public class KCCMBlockCipher
 
         engine.processBlock(macBlock, 0, macBlock, 0);
 
-        int authLen = assocLen;
+        int assocOff = 0;
+        int authLen = aadLen;
         while (authLen != 0)
         {
             for (int byteIndex = 0; byteIndex < engine.getBlockSize(); byteIndex++)
             {
-                macBlock[byteIndex] ^= assocText[byteIndex + assocOff];
+                macBlock[byteIndex] ^= aad[byteIndex + assocOff];
             }
 
             engine.processBlock(macBlock, 0, macBlock, 0);
@@ -255,17 +296,14 @@ public class KCCMBlockCipher
             throw new OutputLengthException("output buffer too short");
         }
 
-        if (associatedText.size() > 0)
+        if (!forEncryption && len < macSize)
         {
-            if (forEncryption)
-            {
-                processAAD(associatedText.getBuffer(), 0, associatedText.size(), data.size());
-            }
-            else
-            {
-                processAAD(associatedText.getBuffer(), 0, associatedText.size(), data.size() - macSize);
-            }
+            throw new InvalidCipherTextException("data too short");
         }
+
+        // the plaintext length goes into G1, taken from this call's input rather than the doFinal buffer
+        // so that processPacket gives the same result whichever way it is reached.
+        processAssociatedText(forEncryption ? len : len - macSize);
 
         if (forEncryption)
         {
