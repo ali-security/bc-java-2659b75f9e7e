@@ -18,6 +18,7 @@ import org.bouncycastle.asn1.x500.style.IETFUtils;
 import org.bouncycastle.asn1.x500.style.RFC4519Style;
 import org.bouncycastle.util.Arrays;
 import org.bouncycastle.util.Integers;
+import org.bouncycastle.util.Properties;
 import org.bouncycastle.util.Strings;
 import org.bouncycastle.util.encoders.Hex;
 
@@ -316,6 +317,27 @@ public class PKIXNameConstraintValidator
             return false;
         }
 
+        if (Properties.isOverrideSet(Properties.X509_SGP22_NAME_CONSTRAINTS))
+        {
+            return withinDNSubtreeSGP22(dns, subtree);
+        }
+
+        // RFC 5280 4.2.1.10 / 7.1: a directoryName constraint is satisfied only when the constraint's
+        // RDNSequence is an initial prefix of the subject's. Match from index 0 only - searching for
+        // the constraint's first RDN at an arbitrary offset let an attacker prepend RDNs ahead of the
+        // permitted sequence (e.g. a subject C=FR,O=Attacker,C=US,O=TrustedOrg,CN=x being judged
+        // inside permitted subtree C=US,O=TrustedOrg) and still pass the permittedSubtrees check. The
+        // relaxed anywhere-match needed for GSMA SGP.22 stays behind Properties.X509_SGP22_NAME_CONSTRAINTS.
+        return withinDNSubtreeFrom(dns, subtree, 0);
+    }
+
+    /**
+     * Relaxed directoryName matching for the GSMA SGP.22 (RSP) profile, where the constraint's
+     * RDNSequence is looked for at any offset in the subject rather than as an initial prefix. This
+     * is not RFC 5280 conformant and is only used when Properties.X509_SGP22_NAME_CONSTRAINTS is set.
+     */
+    private static boolean withinDNSubtreeSGP22(ASN1Sequence dns, ASN1Sequence subtree)
+    {
         int start = 0;
         RDN subtreeRdnStart = RDN.getInstance(subtree.getObjectAt(0));
         for (int j = 0; j < dns.size(); j++)
@@ -333,6 +355,11 @@ public class PKIXNameConstraintValidator
             return false;
         }
 
+        return withinDNSubtreeFrom(dns, subtree, start);
+    }
+
+    private static boolean withinDNSubtreeFrom(ASN1Sequence dns, ASN1Sequence subtree, int start)
+    {
         for (int j = 0; j < subtree.size(); j++)
         {
             // both subtree and dns are a ASN.1 Name and the elements are a RDN
@@ -818,10 +845,14 @@ public class PKIXNameConstraintValidator
     private void checkPermittedEmail(Set permitted, String email)
         throws NameConstraintValidatorException
     {
-        if (permitted == null)
+        if (permitted == null || (email.length() == 0 && permitted.size() == 0))
         {
             return;
         }
+
+        checkEmailNotAmbiguous(email);
+
+        checkNoEmptyLabel(emailHost(email), "Subject email address host");
 
         Iterator it = permitted.iterator();
 
@@ -833,11 +864,6 @@ public class PKIXNameConstraintValidator
             {
                 return;
             }
-        }
-
-        if (email.length() == 0 && permitted.size() == 0)
-        {
-            return;
         }
 
         throw new NameConstraintValidatorException(
@@ -898,6 +924,10 @@ public class PKIXNameConstraintValidator
             return;
         }
 
+        checkEmailNotAmbiguous(email);
+
+        checkNoEmptyLabel(emailHost(email), "Subject email address host");
+
         Iterator it = excluded.iterator();
 
         while (it.hasNext())
@@ -910,6 +940,34 @@ public class PKIXNameConstraintValidator
                     "Email address is from an excluded subtree.");
             }
         }
+    }
+
+    /**
+     * A tested rfc822Name must have exactly one '@': a quoted local part may legally contain '@'
+     * (RFC 5321 sec. 4.1.2), so a value with more than one is ambiguous and could be split into the
+     * wrong host, evading a constraint. Fail closed rather than guess. This applies to tested names
+     * only; a constraint is matched by whole-string equality, so its '@' positions are immaterial.
+     * Skipped when {@link Properties#X509_ALLOW_LENIENT_RFC822_NAME} opts back in to legacy parsing.
+     */
+    private static void checkEmailNotAmbiguous(String email)
+        throws NameConstraintValidatorException
+    {
+        if (email.indexOf('@') != email.lastIndexOf('@')
+            && !Properties.isOverrideSet(Properties.X509_ALLOW_LENIENT_RFC822_NAME))
+        {
+            throw new NameConstraintValidatorException("Subject email address is ambiguous (multiple '@').");
+        }
+    }
+
+    /**
+     * The host of a tested rfc822Name, which is everything past the '@' - or the whole value when
+     * there is none, the form a bare domain takes. This is the host {@link #emailIsConstrained}
+     * compares; the local part is deliberately left out, since a quoted one may legally carry the
+     * doubled dot {@link #checkNoEmptyLabel} refuses in a host.
+     */
+    private static String emailHost(String email)
+    {
+        return email.substring(email.indexOf('@') + 1);
     }
 
     /**
@@ -1027,15 +1085,18 @@ public class PKIXNameConstraintValidator
 
     private boolean emailIsConstrained(String email, String constraint)
     {
-        String sub = email.substring(email.indexOf('@') + 1);
+        // RFC 1034 root-label trailing dot: apply a canonicalisation to the rfc822Name host so a
+        // trailing dot (e.g. "user@bank.com.") cannot slip a leaf past an excluded/permitted
+        // "bank.com" constraint.
+        String sub = stripTrailingDot(email.substring(email.indexOf('@') + 1));
         // a particular mailbox
         if (constraint.indexOf('@') != -1)
         {
-            if (email.equalsIgnoreCase(constraint))
+            if (stripTrailingDot(email).equalsIgnoreCase(stripTrailingDot(constraint)))
             {
                 return true;
             }
-            if (sub.equalsIgnoreCase(constraint.substring(1)))
+            if (sub.equalsIgnoreCase(stripTrailingDot(constraint.substring(1))))
             {
                 return true;
             }
@@ -1043,7 +1104,7 @@ public class PKIXNameConstraintValidator
         // on particular host
         else if (!(constraint.charAt(0) == '.'))
         {
-            if (sub.equalsIgnoreCase(constraint))
+            if (sub.equalsIgnoreCase(stripTrailingDot(constraint)))
             {
                 return true;
             }
@@ -1056,6 +1117,46 @@ public class PKIXNameConstraintValidator
         return false;
     }
 
+    /**
+     * Removes an RFC 1034 root-label trailing dot from a host name, so that "bank.com." and
+     * "bank.com" canonicalise to the same value before a name constraint comparison is made.
+     */
+    private static String stripTrailingDot(String s)
+    {
+        if (s != null)
+        {
+            int sLast = s.length() - 1;
+            if (sLast > 0 && s.charAt(sLast) == '.')
+            {
+                return s.substring(0, sLast);
+            }
+        }
+        return s;
+    }
+
+    /**
+     * A tested host must carry no empty label. RFC 1034 sec. 3.5 admits none but the root, so the
+     * single trailing dot of a fully-qualified name is legal - and {@link #stripTrailingDot} removes
+     * it - while a leading dot, a doubled dot or a second trailing dot is not a name RFC 5280
+     * sec. 4.2.1.6 admits. Such a value is refused rather than canonicalised: deciding that
+     * "example.com.." names example.com would be this validator's guess, and a consumer resolving or
+     * comparing the name does not read it that way, so a name it cannot match is failed closed. This
+     * applies to tested names only - a constraint may legitimately begin with a dot, which is how
+     * this implementation spells "subdomains only".
+     *
+     * @param host the host part of the tested name.
+     * @param nameType how to describe the name in the exception message.
+     * @throws NameConstraintValidatorException if the host carries an empty label.
+     */
+    private static void checkNoEmptyLabel(String host, String nameType)
+        throws NameConstraintValidatorException
+    {
+        if (host.indexOf("..") >= 0 || (host.length() > 1 && host.charAt(0) == '.'))
+        {
+            throw new NameConstraintValidatorException(nameType + " has an empty label.");
+        }
+    }
+
     private boolean withinDomain(String testDomain, String domain)
     {
         String tempDomain = domain;
@@ -1063,6 +1164,10 @@ public class PKIXNameConstraintValidator
         {
             tempDomain = tempDomain.substring(1);
         }
+        // Strip the RFC 1034 root-label trailing dot so the per-label compare doesn't see a
+        // phantom empty label (e.g. a ".bank.com." sub-domain constraint).
+        testDomain = stripTrailingDot(testDomain);
+        tempDomain = stripTrailingDot(tempDomain);
         String[] domainParts = Strings.split(tempDomain, '.');
         String[] testDomainParts = Strings.split(testDomain, '.');
         // must have at least one subdomain
@@ -1091,10 +1196,12 @@ public class PKIXNameConstraintValidator
     private void checkPermittedDNS(Set permitted, String dns)
         throws NameConstraintValidatorException
     {
-        if (permitted == null)
+        if (permitted == null || (dns.length() == 0 && permitted.size() == 0))
         {
             return;
         }
+
+        checkNoEmptyLabel(dns, "DNS name");
 
         Iterator it = permitted.iterator();
 
@@ -1103,14 +1210,10 @@ public class PKIXNameConstraintValidator
             String str = ((String)it.next());
 
             // is sub domain
-            if (withinDomain(dns, str) || dns.equalsIgnoreCase(str))
+            if (isDNSConstrained(str, dns))
             {
                 return;
             }
-        }
-        if (dns.length() == 0 && permitted.size() == 0)
-        {
-            return;
         }
         throw new NameConstraintValidatorException(
             "DNS is not from a permitted subtree.");
@@ -1124,6 +1227,8 @@ public class PKIXNameConstraintValidator
             return;
         }
 
+        checkNoEmptyLabel(dns, "DNS name");
+
         Iterator it = excluded.iterator();
 
         while (it.hasNext())
@@ -1131,12 +1236,24 @@ public class PKIXNameConstraintValidator
             String str = ((String)it.next());
 
             // is sub domain or the same
-            if (withinDomain(dns, str) || dns.equalsIgnoreCase(str))
+            if (isDNSConstrained(str, dns))
             {
                 throw new NameConstraintValidatorException(
                     "DNS is from an excluded subtree.");
             }
         }
+    }
+
+    private boolean isDNSConstrained(String constraint, String dns)
+    {
+        // RFC 1034 root-label trailing dot: a dNSName such as "foo.example.com." must be
+        // canonicalised before matching, otherwise withinDomain splits it to
+        // [..., "com", ""] and the misaligned per-label compare returns "not constrained",
+        // letting the leaf escape an excluded/permitted "example.com" subtree. Matches the
+        // rfc822Name/URI canonicalisation added for CVE-2026-8763.
+        String normDns = stripTrailingDot(dns);
+        String normConstraint = stripTrailingDot(constraint);
+        return normDns.equalsIgnoreCase(normConstraint) || withinDomain(normDns, normConstraint);
     }
 
     /**
@@ -1609,6 +1726,8 @@ public class PKIXNameConstraintValidator
             return;
         }
 
+        checkNoEmptyLabel(extractHostFromURL(uri), "URI host");
+
         Iterator it = excluded.iterator();
 
         while (it.hasNext())
@@ -1774,10 +1893,12 @@ public class PKIXNameConstraintValidator
     private void checkPermittedURI(Set permitted, String uri)
         throws NameConstraintValidatorException
     {
-        if (permitted == null)
+        if (permitted == null || (uri.length() == 0 && permitted.size() == 0))
         {
             return;
         }
+
+        checkNoEmptyLabel(extractHostFromURL(uri), "URI host");
 
         Iterator it = permitted.iterator();
 
@@ -1790,21 +1911,19 @@ public class PKIXNameConstraintValidator
                 return;
             }
         }
-        if (uri.length() == 0 && permitted.size() == 0)
-        {
-            return;
-        }
         throw new NameConstraintValidatorException(
             "URI is not from a permitted subtree.");
     }
 
     private boolean isUriConstrained(String uri, String constraint)
     {
-        String host = extractHostFromURL(uri);
+        // Strip an RFC 1034 root-label trailing dot from the host, matching the rfc822Name path, so a
+        // URI host such as "competitor.example." cannot slip past a "competitor.example" constraint.
+        String host = stripTrailingDot(extractHostFromURL(uri));
         // a host
         if (!constraint.startsWith("."))
         {
-            if (host.equalsIgnoreCase(constraint))
+            if (host.equalsIgnoreCase(stripTrailingDot(constraint)))
             {
                 return true;
             }
