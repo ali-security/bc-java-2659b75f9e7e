@@ -1,0 +1,46 @@
+// Sealed-build init script: turns off the non-test gates (errorprone, checkstyle,
+// nohttp, jacoco), caps test fork parallelism for CI VMs, and prints per-test
+// results plus a summary so the test count is visible in the CI log.
+allprojects { p ->
+    p.afterEvaluate {
+        p.tasks.matching { t ->
+            def n = t.name.toLowerCase()
+            n.startsWith('checkstyle') || n.startsWith('nohttp') || n.startsWith('jacoco')
+        }.configureEach { enabled = false }
+
+        p.tasks.withType(JavaCompile).configureEach { t ->
+            def ep = t.options.extensions.findByName('errorprone')
+            if (ep != null) {
+                ep.enabled = false
+            }
+        }
+
+        p.tasks.withType(Test).configureEach { t ->
+            if (t.maxParallelForks > 2) {
+                t.maxParallelForks = 2
+            }
+            def jc = t.extensions.findByName('jacoco')
+            if (jc != null) {
+                jc.enabled = false
+            }
+            t.testLogging {
+                events 'passed', 'skipped', 'failed'
+                exceptionFormat 'full'
+                showStandardStreams = false
+            }
+            def summary = new File(p.rootProject.buildDir, 'seal-test-summary.txt')
+            t.afterTest { desc, result ->
+                if (result.resultType == TestResult.ResultType.SKIPPED) {
+                    summary.parentFile.mkdirs()
+                    summary << "SEAL SKIPPED ${t.path} ${desc.className}.${desc.name}: skipped by the test itself (JUnit assumption/@Ignore)\n"
+                }
+            }
+            t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                    summary.parentFile.mkdirs()
+                    summary << "SEAL TEST SUMMARY ${t.path}: ${result.resultType} - ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped\n"
+                }
+            }
+        }
+    }
+}

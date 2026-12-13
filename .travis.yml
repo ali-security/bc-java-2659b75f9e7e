@@ -1,3 +1,22 @@
 language: java
-jdk:
-  - openjdk8
+dist: jammy
+install: true
+
+env:
+  jobs:
+    - SEAL_LEG=core-pqc
+    - SEAL_LEG=core-other
+    - SEAL_LEG=prov
+    - SEAL_LEG=util-pkix-pg
+
+before_install:
+  - mkdir -p $HOME/jdk21
+  - curl -fsSL https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.7%2B6/OpenJDK21U-jdk_x64_linux_hotspot_21.0.7_6.tar.gz | tar -xz -C $HOME/jdk21 --strip-components=1
+  - export JAVA_HOME=$HOME/jdk21
+  - export PATH=$JAVA_HOME/bin:$PATH
+  - java -version
+  - mkdir -p $TRAVIS_BUILD_DIR/../bc-test-data
+  - curl -fsSL https://codeload.github.com/bcgit/bc-test-data/tar.gz/refs/tags/r1rv81 | tar -xz -C $TRAVIS_BUILD_DIR/../bc-test-data --strip-components=1
+
+script:
+  - bash ci/seal-travis-test.sh "$SEAL_LEG"
