@@ -58,6 +58,7 @@ public class RegressionTest
         new ImplicitlyCaTest(),
         new KeccakTest(),
         new KeyStoreTest(),
+        new LDAPUtilsTest(),
         new MacTest(),
         new MQVTest(),
         new MultiCertStoreTest(),
