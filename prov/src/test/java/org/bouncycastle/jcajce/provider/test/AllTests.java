@@ -34,6 +34,7 @@ public class AllTests
         suite.addTestSuite(BouncyCastleProviderTest.class);
         suite.addTestSuite(PQCSignatureTest.class);
         suite.addTestSuite(SecretKeyUtilTest.class);
+        suite.addTestSuite(CRLNestingDepthTest.class);
 
         return new BCTestSetup(suite);
     }
